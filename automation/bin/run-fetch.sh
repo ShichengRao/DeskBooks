@@ -25,6 +25,12 @@ FETCH_ARGS=()
 if [[ -n "${DESKBOOKS_FETCH_ONLY:-}" ]]; then
   FETCH_ARGS+=(--only "$DESKBOOKS_FETCH_ONLY")
 fi
+# DESKBOOKS_FETCH_ALL_OR_NOTHING=1 stages nothing unless every source
+# succeeds. A failed run then exits here, before the import half, with the
+# staging directory as it was — so a later retry starts from a clean slate.
+if [[ "${DESKBOOKS_FETCH_ALL_OR_NOTHING:-0}" == "1" ]]; then
+  FETCH_ARGS+=(--all-or-nothing)
+fi
 # No npm install needed: the connector layer has zero dependencies.
 node src/run-fetchers.mjs --config "$CONFIG" ${FETCH_ARGS[@]+"${FETCH_ARGS[@]}"}
 

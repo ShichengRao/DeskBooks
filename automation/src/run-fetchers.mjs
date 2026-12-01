@@ -1,4 +1,4 @@
-import { appendFile, readFile, writeFile } from "node:fs/promises";
+import { appendFile, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -31,6 +31,7 @@ function parseArgs(argv) {
     config: process.env.DESKBOOKS_FETCH_CONFIG || path.join(automationRoot, "config.local.json"),
     source: null,
     only: null,
+    allOrNothing: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -46,6 +47,8 @@ function parseArgs(argv) {
       args.only = argv[++i];
     } else if (arg.startsWith("--only=")) {
       args.only = arg.slice("--only=".length);
+    } else if (arg === "--all-or-nothing") {
+      args.allOrNothing = true;
     } else {
       throw new Error(`unknown argument: ${arg}`);
     }
@@ -150,7 +153,25 @@ function validateEntry(source, entry) {
   }
 }
 
-async function runSource(config, source, only) {
+// Where a file fetched into the pending tree belongs once the run commits:
+// the same path relative to the staging directory. A fetcher that wrote
+// somewhere else cannot be held back, so it cannot take part in an
+// all-or-nothing run.
+function committedPathFor(source, stagingDir, pendingDir, fetchedPath) {
+  const relative = path.relative(pendingDir, fetchedPath);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) {
+    throw new Error(
+      `${source.name}: --all-or-nothing needs every staged file under downloadsDir, got: ${fetchedPath}`,
+    );
+  }
+  return path.join(stagingDir, relative);
+}
+
+// With a `pendingDir` the source fetches into that tree and nothing is
+// recorded: each returned item carries `heldAt`, the file's current path,
+// and the caller moves and records it once every source has succeeded.
+// Without one, entries are recorded as they are validated.
+async function runSource(config, source, only, pendingDir = null) {
   const modulePath = resolveFrom(config.__dir, source.module);
   const fetcher = await import(pathToFileURL(modulePath).href);
   if (typeof fetcher.fetch !== "function") {
@@ -158,7 +179,7 @@ async function runSource(config, source, only) {
   }
 
   const stagingDir = stagingDirFor(config);
-  const downloadsDir = sourceDownloadDir(stagingDir, source.name);
+  const downloadsDir = sourceDownloadDir(pendingDir ?? stagingDir, source.name);
   await ensureDir(downloadsDir);
 
   const profile = profileFor(config, source);
@@ -191,9 +212,10 @@ async function runSource(config, source, only) {
   const entries = [];
   for (const item of staged) {
     validateEntry(source, item);
-    const filePath = path.resolve(expandHome(item.path));
-    await assertNonEmptyFile(filePath);
-    const sha256 = await fileSha256(filePath);
+    const fetchedPath = path.resolve(expandHome(item.path));
+    await assertNonEmptyFile(fetchedPath);
+    const sha256 = await fileSha256(fetchedPath);
+    const filePath = pendingDir ? committedPathFor(source, stagingDir, pendingDir, fetchedPath) : fetchedPath;
     const entry = {
       source: source.name,
       kind: item.kind,
@@ -204,14 +226,34 @@ async function runSource(config, source, only) {
       sha256,
       downloaded_at: new Date().toISOString(),
     };
-    entries.push(entry);
+    if (pendingDir) {
+      entries.push({ entry, heldAt: fetchedPath });
+      continue;
+    }
+    entries.push({ entry, heldAt: null });
     await appendManifest(stagingDir, entry);
     console.log(`[fetch] ${source.name}: staged ${item.kind} ${filePath}`);
+  }
+  if (pendingDir && entries.length > 0) {
+    console.log(`[fetch] ${source.name}: fetched ${entries.length} file(s), held until every source succeeds`);
   }
   return entries;
 }
 
-export async function runFetchers({ configPath, sourceFilter = null, only = null } = {}) {
+// The second half of an all-or-nothing run: every source has succeeded, so
+// the held files move into place and only then enter the manifest. The
+// pending tree sits inside the staging directory, which keeps each move a
+// same-filesystem rename.
+async function commitHeld(stagingDir, held) {
+  for (const { entry, heldAt } of held) {
+    await ensureDir(path.dirname(entry.path));
+    await rename(heldAt, entry.path);
+    await appendManifest(stagingDir, entry);
+    console.log(`[fetch] ${entry.source}: staged ${entry.kind} ${entry.path}`);
+  }
+}
+
+export async function runFetchers({ configPath, sourceFilter = null, only = null, allOrNothing = false } = {}) {
   if (only != null && !ONLY_KINDS.has(only)) {
     throw new Error(`only must be ${[...ONLY_KINDS.keys()].join(" or ")}, got: ${only}`);
   }
@@ -229,25 +271,61 @@ export async function runFetchers({ configPath, sourceFilter = null, only = null
     validateSource(source);
   }
 
-  const runEntries = [];
-  const failures = [];
-  // One failing source must not abort the run: later sources still fetch,
-  // and the latest manifest is still written for whatever succeeded.
-  for (const source of enabledSources) {
-    try {
-      const entries = await runSource(config, source, only);
-      runEntries.push(...entries);
-    } catch (error) {
-      failures.push({ source: source.name, error });
-      console.error(`[fetch] ${source.name} failed: ${error.message}`);
+  const stagingDir = stagingDirFor(config);
+  // An all-or-nothing run fetches into a pending tree and touches the
+  // staging directory only once every source has succeeded. A run that
+  // feeds one net-worth mark wants this: balances from some connections
+  // and not others look like a finished fetch, and a retry would then mix
+  // two fetch times in one mark.
+  let pendingDir = null;
+  if (allOrNothing) {
+    await ensureDir(stagingDir);
+    pendingDir = await mkdtemp(path.join(stagingDir, ".fetch-pending-"));
+  }
+
+  try {
+    const produced = [];
+    const failures = [];
+    // By default one failing source must not abort the run: later sources
+    // still fetch, and the latest manifest is still written for whatever
+    // succeeded. All-or-nothing stops at the first failure instead, since
+    // nothing fetched after it could be kept.
+    for (const [index, source] of enabledSources.entries()) {
+      try {
+        produced.push(...(await runSource(config, source, only, pendingDir)));
+      } catch (error) {
+        failures.push({ source: source.name, error });
+        console.error(`[fetch] ${source.name} failed: ${error.message}`);
+        if (allOrNothing) {
+          const skipped = enabledSources.length - index - 1;
+          if (skipped > 0) {
+            console.error(`[fetch] all-or-nothing: not fetching the ${skipped} source(s) after it`);
+          }
+          break;
+        }
+      }
+    }
+    if (allOrNothing && failures.length > 0) {
+      // Neither manifest is written: the latest manifest keeps describing
+      // the last run that staged anything, which is still the truth.
+      console.error("[fetch] all-or-nothing: staged nothing; the staging directory is unchanged");
+      return { entries: [], failures };
+    }
+    if (allOrNothing) {
+      await commitHeld(stagingDir, produced);
+    }
+    const runEntries = produced.map((item) => item.entry);
+    if (only && runEntries.length === 0 && failures.length === 0) {
+      console.warn(`[fetch] nothing matched --only ${only}; the latest manifest is empty`);
+    }
+    const latestManifestPath = await writeLatestManifest(stagingDir, runEntries);
+    console.log(`[fetch] latest manifest: ${latestManifestPath}`);
+    return { entries: runEntries, failures };
+  } finally {
+    if (pendingDir) {
+      await rm(pendingDir, { recursive: true, force: true });
     }
   }
-  if (only && runEntries.length === 0 && failures.length === 0) {
-    console.warn(`[fetch] nothing matched --only ${only}; the latest manifest is empty`);
-  }
-  const latestManifestPath = await writeLatestManifest(stagingDirFor(config), runEntries);
-  console.log(`[fetch] latest manifest: ${latestManifestPath}`);
-  return { entries: runEntries, failures };
 }
 
 async function main() {
@@ -256,9 +334,13 @@ async function main() {
     configPath: args.config,
     sourceFilter: args.source,
     only: args.only,
+    allOrNothing: args.allOrNothing,
   });
   if (failures.length > 0) {
     const names = failures.map((f) => f.source).join(", ");
+    if (args.allOrNothing) {
+      throw new Error(`${names} failed; staged nothing (--all-or-nothing)`);
+    }
     throw new Error(`${failures.length} source(s) failed (${names}); staged ${entries.length} file(s) from the rest`);
   }
 }

@@ -17,6 +17,8 @@ This document tracks local configuration, credentials, and environment variables
 ## Automation (optional connectors)
 
 - `DESKBOOKS_FETCH_CONFIG` — optional. Path to the connector config; defaults to `automation/config.local.json`.
+- `DESKBOOKS_FETCH_ONLY` — optional. `balances` or `transactions` narrows `run-fetch.sh` to that half of a fetch.
+- `DESKBOOKS_FETCH_ALL_OR_NOTHING` — optional. `1` makes `run-fetch.sh` stage nothing unless every source succeeds.
 - `DESKBOOKS_IMPORT_APPLY` — optional. `1` makes `make fetch-apply`/`run-fetch.sh` apply staged rows (after a backup) instead of preview-only.
 - `DESKBOOKS_IMPORT_MANIFEST` — optional. Manifest path for `app.automation_import`; the wrapper defaults to the latest run's manifest.
 - `DESKBOOKS_IMPORT_STAGING_DIR` — optional. Staging directory override for `app.automation_import`.

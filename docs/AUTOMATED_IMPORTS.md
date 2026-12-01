@@ -30,7 +30,9 @@ Additional fail-closed rules: fetchers must return non-empty files, the
 importer refuses files outside the staging directory, and duplicate
 detection plus sha256 idempotency make re-runs safe. One failing connector
 does not abort the run — other sources still stage and import, and the run
-exits nonzero so the failure is visible.
+exits nonzero so the failure is visible. A run can ask for the opposite,
+where one failure stages nothing at all: see
+[All or nothing](#all-or-nothing).
 
 The connector layer has **zero npm dependencies**; nothing needs installing.
 
@@ -296,6 +298,35 @@ inside whichever half runs, and a source left with nothing to stage for that
 half is skipped rather than failed — so a source that only ever produces
 rows costs a `--only balances` run nothing but a log line.
 
+### All or nothing
+
+By default a failed source costs the run only that source. That is the
+right trade for rows, where each account's file stands on its own. It is
+the wrong one for a run that feeds a single net-worth mark: balances from
+some connections and not others look like a finished fetch, and a retry
+later in the day fills the gaps with numbers read hours after the rest.
+
+`run-fetchers.mjs --all-or-nothing` (or `DESKBOOKS_FETCH_ALL_OR_NOTHING=1`
+through `run-fetch.sh`) makes the run one unit:
+
+```sh
+DESKBOOKS_FETCH_ONLY=balances DESKBOOKS_FETCH_ALL_OR_NOTHING=1 automation/bin/run-fetch.sh
+```
+
+Sources fetch into a pending directory inside the staging directory, and
+their files move into place and enter the manifests only once every source
+has succeeded. On a failure the run stops at that source, exits nonzero
+before the import half, and leaves the staging directory exactly as it was
+— no files, no manifest entries, and `latest-manifest.jsonl` still
+describing the last run that staged something. Running it again later is
+then a clean retry rather than a top-up.
+
+It stops at the first failure rather than trying the remaining sources,
+since nothing fetched after it could be kept. A fetcher takes part by
+writing under the `downloadsDir` it is handed, which `writeStagedFile`
+does; one that stages a file anywhere else fails the run, because that file
+could not be held back.
+
 There is no built-in scheduler; run the make targets when you want fresh
 data, or wire them into cron/launchd yourself if you want it periodic. A
 `launchd` agent that fires daily and returns early unless the calendar day
@@ -303,6 +334,13 @@ is one it wants keeps the chosen days in the script, where changing them
 does not mean reinstalling the agent. `StartCalendarInterval` is wall-clock,
 so on a daylight-saving changeover the job can fire an hour off — harmless
 for a day-grained schedule, but worth knowing before depending on the hour.
+
+The same shape gives a retry without a loop. Give the agent a second time
+of day, and have the script write a marker file when a run succeeds and
+return early when the marker for the current period already exists: the
+later firing then does nothing after a success and is the retry after a
+failure. Paired with all-or-nothing, the retry never builds on a partial
+first attempt.
 
 ## Verifying the automation layer
 
