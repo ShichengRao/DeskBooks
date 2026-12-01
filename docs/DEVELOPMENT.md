@@ -25,6 +25,19 @@ backend is FastAPI/uvicorn on port 8765 with auto-reload enabled. Use
 be any valid TCP port from `1` to `65535`; `FRONTEND_PORT` and `BACKEND_PORT`
 are accepted as aliases for `PORT` and `API_PORT`.
 
+`./run.sh` also watches the backend while it runs. It requests `/api/health`
+every 10 seconds; after three misses in a row it prints what the backend
+processes looked like, asks the worker for a dump of every thread's stack
+(the backend prints one on `SIGUSR1`), and restarts the backend. The misses
+are needed because uvicorn's auto-reload only replaces its worker when a
+source file changes: a worker that dies or hangs otherwise leaves the port
+open with nothing answering, and the UI shows a "backend isn't answering"
+banner. After three restarts that didn't help (a syntax error, say) the
+watchdog stops restarting and waits for the backend to come back. Lines
+from it are prefixed `[watchdog]` and timestamped. To get a thread dump by
+hand, send `SIGUSR1` to the worker, never to the watcher above it: `kill
+-USR1 <pid>` where the pid's command contains `multiprocessing.spawn`.
+
 The backend OpenAPI docs are available at:
 
 <http://127.0.0.1:8765/docs>

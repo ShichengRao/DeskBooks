@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link, matchPath, NavLink, Outlet, useLocation } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import clsx from "clsx";
-import { api, getTabProfile, PROFILE_GONE_EVENT, setTabProfile } from "../api/client";
+import { api, getTabProfile, pingBackend, PROFILE_GONE_EVENT, setTabProfile } from "../api/client";
 import { Field } from "./Field";
 import { SidePanel } from "./SidePanel";
 import type { Profile, ProfileList } from "../api/types";
@@ -106,6 +106,8 @@ const workflowClass = (isActive: boolean) =>
     isActive ? "bg-brand-100 text-brand-800" : "text-ink-600 hover:bg-ink-100 hover:text-ink-900",
   );
 
+const BACKEND_HEALTH_KEY = ["backend-health"] as const;
+
 export function Layout() {
   const queryClient = useQueryClient();
   const navRef = useRef<HTMLElement>(null);
@@ -125,6 +127,32 @@ export function Layout() {
     // Keep the menu's default marker fresh when returning to this tab.
     refetchOnWindowFocus: "always",
   });
+
+  // Pages render a failed or hung query as an empty page, so an
+  // unreachable backend would otherwise look like missing data. Probe it
+  // separately and say so. Polls faster while down so the banner clears
+  // soon after the backend is back.
+  const health = useQuery({
+    queryKey: BACKEND_HEALTH_KEY,
+    queryFn: () => pingBackend(),
+    retry: 1,
+    staleTime: 0,
+    refetchInterval: (query) => (query.state.status === "error" ? 3_000 : 15_000),
+    refetchOnWindowFocus: "always",
+  });
+  const backendDown = health.isError;
+  const wasDown = useRef(false);
+  useEffect(() => {
+    if (backendDown) {
+      wasDown.current = true;
+      return;
+    }
+    if (!wasDown.current || !health.isSuccess) return;
+    wasDown.current = false;
+    // Whatever failed or hung while the backend was away is stale; reload
+    // it all so the page fills in without a manual refresh.
+    queryClient.invalidateQueries({ predicate: (query) => query.queryKey[0] !== BACKEND_HEALTH_KEY[0] });
+  }, [backendDown, health.isSuccess, queryClient]);
 
   useEffect(() => {
     const active = profiles.data?.active_slug;
@@ -381,6 +409,16 @@ export function Layout() {
           ))}
         </nav>
       </header>
+      {backendDown && (
+        <div
+          role="alert"
+          className="border-b border-bad-500/30 bg-bad-500/10 px-4 py-2 text-sm text-bad-700 sm:px-6"
+        >
+          <strong>The backend isn't answering</strong>, so nothing can load or save. Still
+          trying… <code>./run.sh</code> restarts it on its own within about a minute; if this
+          message stays, check the terminal running it.
+        </div>
+      )}
       {goneProfile && (
         <div className="flex flex-wrap items-center gap-3 border-b border-bad-500/30 bg-bad-500/10 px-4 py-2 text-sm text-bad-700 sm:px-6">
           <span className="flex-1 min-w-0">

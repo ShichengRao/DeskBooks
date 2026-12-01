@@ -86,6 +86,23 @@ export const api = {
   },
 };
 
+// Liveness probe with its own deadline. A wedged backend still accepts the
+// connection and then never answers, so a plain fetch would hang instead of
+// failing — and a hung query looks exactly like an empty page. The deadline
+// turns that silence into an error the layout can show.
+export async function pingBackend(timeoutMs = 5000): Promise<true> {
+  const path = "/api/health";
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(BASE + path, { signal: controller.signal, cache: "no-store" });
+    if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+    return true;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export function qs(params: Record<string, unknown>): string {
   const u = new URLSearchParams();
   for (const [k, v] of Object.entries(params)) {

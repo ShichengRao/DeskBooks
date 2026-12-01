@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import faulthandler
 import os
 import signal
 import threading
@@ -27,6 +28,22 @@ from .routers import (
     transactions,
     trips,
 )
+
+
+def _dump_stacks_on_sigusr1() -> None:
+    # A stuck worker can't answer a request asking what it is doing, so
+    # ./run.sh's watchdog signals it instead: SIGUSR1 prints every thread's
+    # stack to stderr. faulthandler writes from the signal handler itself,
+    # so this works even when the event loop or the thread pool is wedged.
+    if not hasattr(signal, "SIGUSR1") or not hasattr(faulthandler, "register"):
+        return  # Windows
+    try:
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
+    except (OSError, ValueError, RuntimeError):
+        pass  # stderr has no file descriptor (captured or detached)
+
+
+_dump_stacks_on_sigusr1()
 
 
 @asynccontextmanager
