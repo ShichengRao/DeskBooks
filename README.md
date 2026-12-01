@@ -39,6 +39,10 @@ make open
 
 To stop the app, press `Ctrl-C` in the terminal running `./run.sh`.
 
+The app can be left running. If the backend ever stops answering, the page
+says so in a banner instead of showing empty tabs, and `./run.sh` restarts
+the backend on its own within about a minute.
+
 If another local copy is already using the default ports, run DeskBooks on
 alternate ports:
 

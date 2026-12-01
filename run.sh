@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Single-command launcher: starts the backend, the Vite dev server, and
-# opens the browser. Ctrl-C cleans both up.
+# opens the browser. Ctrl-C cleans both up. While it runs, a watchdog polls
+# the backend and restarts it if it stops answering.
 
 set -euo pipefail
 
@@ -93,14 +94,62 @@ validate_port "backend port" "$BACKEND_PORT"
 BACKEND_PID=""
 FRONTEND_PID=""
 
+# Watchdog timing, in seconds. The backend is probed every HEALTH_INTERVAL;
+# HEALTH_FAILS_BEFORE_RESTART misses in a row (about 30s) trigger a restart,
+# which rides out an ordinary auto-reload. After MAX_RESTARTS restarts that
+# didn't help, the watchdog stops restarting and waits for the backend to
+# come back on its own (a code fix that triggers an auto-reload, say).
+HEALTH_INTERVAL=10
+HEALTH_TIMEOUT=5
+HEALTH_FAILS_BEFORE_RESTART=3
+MAX_RESTARTS=3
+
+# Every process below $1, depth-first. `uv run` and `npm run` are wrappers,
+# so the servers themselves are grandchildren of this script.
+descendants() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null || true); do
+    echo "$child"
+    descendants "$child"
+  done
+}
+
+# Stop $1 and everything below it: ask nicely, then force whatever is left.
+# A wedged process can ignore SIGTERM, and until it is gone it keeps its
+# port.
+stop_tree() {
+  local root="$1" pids pid
+  [[ -n "$root" ]] || return 0
+  pids="$root $(descendants "$root" | tr '\n' ' ')"
+  # stderr is silenced for the whole block so bash's own "Terminated"
+  # notice for the reaped child doesn't land in the output.
+  {
+    # shellcheck disable=SC2086
+    kill $pids || true
+    for _ in $(seq 1 25); do
+      local alive=0
+      for pid in $pids; do
+        if kill -0 "$pid"; then alive=1; fi
+      done
+      [[ "$alive" == "0" ]] && break
+      sleep 0.2
+    done
+    # shellcheck disable=SC2086
+    kill -9 $pids || true
+    wait "$root" || true
+  } 2>/dev/null
+}
+
 cleanup() {
+  trap - INT TERM EXIT
   echo ""
   echo "stopping…"
-  [[ -n "$BACKEND_PID" ]] && kill "$BACKEND_PID" 2>/dev/null || true
-  [[ -n "$FRONTEND_PID" ]] && kill "$FRONTEND_PID" 2>/dev/null || true
-  wait 2>/dev/null || true
+  stop_tree "$BACKEND_PID"
+  stop_tree "$FRONTEND_PID"
 }
-trap cleanup INT TERM EXIT
+trap cleanup EXIT
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 # --- prereqs ---
 command -v uv >/dev/null 2>&1 || { echo "uv not found. Install: https://docs.astral.sh/uv/" >&2; exit 1; }
@@ -119,10 +168,57 @@ fi
 echo "[setup] bootstrapping active profile (idempotent)…"
 uv run python -m app.bootstrap
 
-echo "[backend] uvicorn http://127.0.0.1:${BACKEND_PORT} (auto-reload)"
 CORS_ORIGINS="${PFA_CORS_ORIGINS:-http://localhost:${FRONTEND_PORT},http://127.0.0.1:${FRONTEND_PORT}}"
-PFA_ALLOW_SHUTDOWN=1 PFA_CORS_ORIGINS="$CORS_ORIGINS" uv run uvicorn app.main:app --host 127.0.0.1 --port "$BACKEND_PORT" --log-level warning --reload --reload-dir app &
-BACKEND_PID=$!
+
+start_backend() {
+  cd "$ROOT/backend"
+  PFA_ALLOW_SHUTDOWN=1 PFA_CORS_ORIGINS="$CORS_ORIGINS" uv run uvicorn app.main:app --host 127.0.0.1 --port "$BACKEND_PORT" --log-level warning --reload --reload-dir app &
+  BACKEND_PID=$!
+}
+
+backend_healthy() {
+  curl -fsS -m "$HEALTH_TIMEOUT" -o /dev/null "http://127.0.0.1:${BACKEND_PORT}/api/health" 2>/dev/null
+}
+
+# With --reload, uvicorn is a file watcher plus the worker that serves
+# requests. The watcher holds the port and never notices a dead or stuck
+# worker, so the worker is the process worth reporting on.
+backend_worker_pid() {
+  local pid
+  for pid in $(descendants "$BACKEND_PID"); do
+    if ps -o command= -p "$pid" 2>/dev/null | grep -q "multiprocessing.spawn"; then
+      echo "$pid"
+      return 0
+    fi
+  done
+}
+
+watchdog_log() {
+  echo "[watchdog] $(date '+%Y-%m-%d %H:%M:%S') $*"
+}
+
+# Record what the unresponsive backend looked like before it is replaced;
+# afterwards there is nothing left to inspect.
+report_backend_state() {
+  local worker
+  worker="$(backend_worker_pid)"
+  watchdog_log "backend processes (STAT T = suspended, Z = dead):"
+  # shellcheck disable=SC2046
+  ps -o pid,ppid,stat,etime,rss,command -p "$BACKEND_PID" $(descendants "$BACKEND_PID") 2>/dev/null | sed 's/^/[watchdog]   /' || true
+  if [[ -z "$worker" ]]; then
+    watchdog_log "the worker process is gone; only the file watcher was holding port ${BACKEND_PORT}"
+    return 0
+  fi
+  # The backend dumps every thread's stack to this terminal on SIGUSR1
+  # (see app/main.py). A dump that never appears is itself a finding: the
+  # worker is suspended or stuck outside Python.
+  watchdog_log "the worker (pid ${worker}) is alive but not answering; asking it for a thread dump:"
+  kill -USR1 "$worker" 2>/dev/null || true
+  sleep 1
+}
+
+echo "[backend] uvicorn http://127.0.0.1:${BACKEND_PORT} (auto-reload)"
+start_backend
 
 # --- frontend ---
 cd "$ROOT/frontend"
@@ -155,6 +251,15 @@ if [[ "$OPEN_BROWSER" != "0" ]] && command -v open >/dev/null 2>&1; then
   open "http://localhost:${FRONTEND_PORT}" || true
 fi
 
+if ! command -v curl >/dev/null 2>&1; then
+  echo "[watchdog] curl not found; the backend will not be restarted if it stops answering"
+  HEALTH_INTERVAL=0
+fi
+
+ticks=0
+health_fails=0
+restarts=0
+gave_up=0
 while true; do
   if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
     echo "[backend] stopped"
@@ -165,4 +270,36 @@ while true; do
     exit 0
   fi
   sleep 1
+
+  ticks=$((ticks + 1))
+  if [[ "$HEALTH_INTERVAL" == "0" ]] || (( ticks % HEALTH_INTERVAL != 0 )); then
+    continue
+  fi
+  if backend_healthy; then
+    if (( restarts > 0 || gave_up == 1 )); then
+      watchdog_log "backend is answering again"
+    fi
+    health_fails=0
+    restarts=0
+    gave_up=0
+    continue
+  fi
+  health_fails=$((health_fails + 1))
+  if (( gave_up == 1 || health_fails < HEALTH_FAILS_BEFORE_RESTART )); then
+    continue
+  fi
+
+  watchdog_log "backend has not answered /api/health for $((health_fails * HEALTH_INTERVAL))s"
+  report_backend_state
+  if (( restarts >= MAX_RESTARTS )); then
+    watchdog_log "restarting ${MAX_RESTARTS} times did not help; leaving the backend alone."
+    watchdog_log "look for a Python error above. Fix it and save (auto-reload picks it up), or Ctrl-C and rerun ./run.sh."
+    gave_up=1
+    continue
+  fi
+  restarts=$((restarts + 1))
+  watchdog_log "restarting the backend (attempt ${restarts} of ${MAX_RESTARTS})…"
+  stop_tree "$BACKEND_PID"
+  start_backend
+  health_fails=0
 done
