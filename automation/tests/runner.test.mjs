@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -284,4 +284,156 @@ test("rejects an --only value that names no kind", async () => {
     runFetchers({ configPath: path.join(tmpdir(), "nonexistent.json"), only: "balance" }),
     /only must be balances or transactions, got: balance/,
   );
+});
+
+// All-or-nothing is for a run that feeds one net-worth mark: balances from
+// some connections and not others read as a finished fetch.
+async function writeFetcher(dir, name, body) {
+  const file = path.join(dir, `${name}.mjs`);
+  await writeFile(file, body);
+  return file;
+}
+
+const WRITES_ONE_FILE = `import { mkdir, writeFile } from "node:fs/promises";
+import path from "node:path";
+export async function fetch({ downloadsDir, source }) {
+  await mkdir(downloadsDir, { recursive: true });
+  const file = path.join(downloadsDir, "statement.csv");
+  await writeFile(file, "Date,Description,Amount\\n2026-07-01," + source.name + ",-4.50\\n");
+  return { files: [file] };
+}
+`;
+
+async function listTree(root) {
+  const found = [];
+  async function walk(dir) {
+    for (const item of await readdir(dir, { withFileTypes: true })) {
+      const full = path.join(dir, item.name);
+      if (item.isDirectory()) {
+        await walk(full);
+      } else {
+        found.push(path.relative(root, full));
+      }
+    }
+  }
+  await walk(root);
+  return found.sort();
+}
+
+test("--all-or-nothing leaves the staging directory untouched when a source fails", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deskbooks-runner-"));
+  const stagingDir = path.join(dir, "staging");
+  const good = await writeFetcher(dir, "good", WRITES_ONE_FILE);
+  const failing = await writeFetcher(dir, "failing", "export async function fetch() { throw new Error('boom'); }\n");
+  const counting = await writeFetcher(
+    dir,
+    "counting",
+    `import { writeFile } from "node:fs/promises";
+export async function fetch({ source }) {
+  await writeFile(source.ranMarker, "ran");
+  throw new Error("should not have been fetched");
+}
+`,
+  );
+  const ranMarker = path.join(dir, "third-source-ran");
+
+  // An earlier run's state is what a failed run must leave exactly as it was.
+  await mkdir(path.join(stagingDir, "downloads", "first"), { recursive: true });
+  await writeFile(path.join(stagingDir, "downloads", "first", "statement.csv"), "earlier run\n");
+  await writeFile(path.join(stagingDir, "manifest.jsonl"), '{"source":"first","earlier":true}\n');
+  await writeFile(path.join(stagingDir, "latest-manifest.jsonl"), '{"source":"first","earlier":true}\n');
+
+  const configPath = await writeConfig(dir, {
+    stagingDir,
+    sources: [
+      { name: "first", module: good, accountId: 1, importerName: "running_balance_bank" },
+      { name: "flaky", module: failing },
+      { name: "third", module: counting, ranMarker },
+    ],
+  });
+
+  const { entries, failures } = await runFetchers({ configPath, allOrNothing: true });
+
+  assert.deepEqual(entries, []);
+  assert.deepEqual(
+    failures.map((f) => f.source),
+    ["flaky"],
+  );
+  // The run was already lost, so the source after the failure is not asked.
+  await assert.rejects(readFile(ranMarker), { code: "ENOENT" });
+
+  assert.deepEqual(await listTree(stagingDir), [
+    "downloads/first/statement.csv",
+    "latest-manifest.jsonl",
+    "manifest.jsonl",
+  ]);
+  assert.equal(await readFile(path.join(stagingDir, "downloads", "first", "statement.csv"), "utf8"), "earlier run\n");
+  assert.deepEqual(await readJsonl(path.join(stagingDir, "manifest.jsonl")), [{ source: "first", earlier: true }]);
+  assert.deepEqual(await readJsonl(path.join(stagingDir, "latest-manifest.jsonl")), [
+    { source: "first", earlier: true },
+  ]);
+});
+
+test("--all-or-nothing stages every file in place once every source succeeds", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deskbooks-runner-"));
+  const stagingDir = path.join(dir, "staging");
+  const good = await writeFetcher(dir, "good", WRITES_ONE_FILE);
+  const configPath = await writeConfig(dir, {
+    stagingDir,
+    sources: [
+      { name: "first", module: good, accountId: 1, importerName: "running_balance_bank" },
+      { name: "second", module: good, accountId: 2, importerName: "running_balance_bank" },
+    ],
+  });
+
+  const { entries, failures } = await runFetchers({ configPath, allOrNothing: true });
+
+  assert.equal(failures.length, 0);
+  // Manifest paths name where the files ended up, not where they were held.
+  assert.deepEqual(
+    entries.map((e) => e.path),
+    [
+      path.join(stagingDir, "downloads", "first", "statement.csv"),
+      path.join(stagingDir, "downloads", "second", "statement.csv"),
+    ],
+  );
+  for (const entry of entries) {
+    assert.match(await readFile(entry.path, "utf8"), new RegExp(`,${entry.source},`));
+  }
+  assert.deepEqual(await readJsonl(path.join(stagingDir, "manifest.jsonl")), entries);
+  assert.deepEqual(await readJsonl(path.join(stagingDir, "latest-manifest.jsonl")), entries);
+  // Nothing of the pending tree outlives the run.
+  assert.deepEqual(await listTree(stagingDir), [
+    "downloads/first/statement.csv",
+    "downloads/second/statement.csv",
+    "latest-manifest.jsonl",
+    "manifest.jsonl",
+  ]);
+  assert.deepEqual((await readdir(stagingDir)).sort(), ["downloads", "latest-manifest.jsonl", "manifest.jsonl"]);
+});
+
+test("--all-or-nothing fails a source that stages a file it cannot hold back", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "deskbooks-runner-"));
+  const stagingDir = path.join(dir, "staging");
+  const elsewhere = path.join(dir, "elsewhere.csv");
+  const wanders = await writeFetcher(
+    dir,
+    "wanders",
+    `import { writeFile } from "node:fs/promises";
+export async function fetch({ source }) {
+  await writeFile(source.target, "Date,Description,Amount\\n2026-07-01,COFFEE,-4.50\\n");
+  return { files: [source.target] };
+}
+`,
+  );
+  const configPath = await writeConfig(dir, {
+    stagingDir,
+    sources: [{ name: "wanders", module: wanders, target: elsewhere, accountId: 1, importerName: "running_balance_bank" }],
+  });
+
+  const { entries, failures } = await runFetchers({ configPath, allOrNothing: true });
+
+  assert.deepEqual(entries, []);
+  assert.match(failures[0].error.message, /needs every staged file under downloadsDir/);
+  assert.deepEqual(await readdir(stagingDir), []);
 });
