@@ -43,8 +43,9 @@ The app can be left running. If the backend ever stops answering, the page
 says so in a banner instead of showing empty tabs, and `./run.sh` restarts
 the backend on its own within about a minute.
 
-If another local copy is already using the default ports, run DeskBooks on
-alternate ports:
+If a port is already taken, `./run.sh` names the process using it and exits
+without starting anything. If that is another local copy you want to keep,
+run DeskBooks on alternate ports:
 
 ```bash
 make dev PORT=5172 API_PORT=8766

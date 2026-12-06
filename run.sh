@@ -142,6 +142,8 @@ stop_tree() {
 
 cleanup() {
   trap - INT TERM EXIT
+  # Nothing was started (a failed prereq or a taken port): nothing to stop.
+  [[ -n "$BACKEND_PID$FRONTEND_PID" ]] || return 0
   echo ""
   echo "stopping…"
   stop_tree "$BACKEND_PID"
@@ -154,6 +156,52 @@ trap 'cleanup; exit 143' TERM
 # --- prereqs ---
 command -v uv >/dev/null 2>&1 || { echo "uv not found. Install: https://docs.astral.sh/uv/" >&2; exit 1; }
 command -v npm >/dev/null 2>&1 || { echo "npm not found. Install Node.js first." >&2; exit 1; }
+
+# --- ports ---
+# Both servers bind a fixed port and die if it is taken. Uvicorn's own
+# message is a bare "[Errno 48] Address already in use", so name the holder
+# here: usually another ./run.sh, and its directory says which checkout.
+port_listeners() {
+  command -v lsof >/dev/null 2>&1 || return 0
+  lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | sort -un || true
+}
+
+# Print who is listening on port $2, each line prefixed with $1. Returns 1
+# when nothing is.
+describe_port() {
+  local prefix="$1" port="$2" pids pid dir
+  pids="$(port_listeners "$port")"
+  [[ -n "$pids" ]] || return 1
+  for pid in $pids; do
+    echo "$prefix   pid $pid, up $(ps -o etime= -p "$pid" 2>/dev/null | tr -d ' '): $(ps -o command= -p "$pid" 2>/dev/null)"
+    dir="$(lsof -a -p "$pid" -d cwd -Fn 2>/dev/null | sed -n 's/^n//p')"
+    [[ -z "$dir" ]] || echo "$prefix     running in $dir"
+  done
+  echo "$prefix stop it with: kill $(echo $pids)"
+}
+
+require_free_port() {
+  local label="$1" port="$2" flag="$3"
+  (echo > "/dev/tcp/127.0.0.1/${port}") 2>/dev/null || return 0
+  echo "[setup] port ${port} (${label}) is already in use:" >&2
+  if ! describe_port "[setup]" "$port" >&2; then
+    echo "[setup]   it is not one of your processes; try: sudo lsof -nP -iTCP:${port} -sTCP:LISTEN" >&2
+  fi
+  echo "[setup] or start on another port: ./run.sh ${flag} PORT" >&2
+  exit 1
+}
+
+# For a server that has just exited: a port that is still held went to
+# something else (a restart that raced another launch, say).
+report_lost_port() {
+  local holders
+  holders="$(describe_port "$1" "$2")" || return 0
+  echo "$1 port $2 is held by:"
+  echo "$holders"
+}
+
+require_free_port "backend" "$BACKEND_PORT" "--api-port"
+require_free_port "frontend" "$FRONTEND_PORT" "--port"
 
 # --- backend ---
 cd "$ROOT/backend"
@@ -263,10 +311,12 @@ gave_up=0
 while true; do
   if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
     echo "[backend] stopped"
+    report_lost_port "[backend]" "$BACKEND_PORT"
     exit 0
   fi
   if ! kill -0 "$FRONTEND_PID" 2>/dev/null; then
     echo "[frontend] stopped"
+    report_lost_port "[frontend]" "$FRONTEND_PORT"
     exit 0
   fi
   sleep 1
