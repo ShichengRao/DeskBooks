@@ -112,12 +112,19 @@ export function SankeySvg({
       }
     }
 
-    const plotTop = 8;
-    const plotH = height - plotTop - 8;
+    const padTop = 22;
+    const padBottom = 16;
+    const basePlotH = Math.max(height - padTop - padBottom, 1);
+    // Let the diagram grow taller when a column has many nodes so gaps and
+    // MIN_H floors don't crush ribbons or clip the bottom rows/labels.
+    const targetPlotH = Math.max(
+      basePlotH,
+      ...columns.map((column) => (column.length - 1) * GAP + Math.max(column.length * 24, 380)),
+    );
     const scale = Math.min(
       ...columns.map((column) => {
         const total = column.reduce((s, i) => s + value[i], 0);
-        return total > 0 ? (plotH - (column.length - 1) * GAP) / total : Infinity;
+        return total > 0 ? (targetPlotH - (column.length - 1) * GAP) / total : Infinity;
       }),
     );
 
@@ -136,13 +143,18 @@ export function SankeySvg({
     const colX = (d: number) =>
       leftGutter + PAD_X + (maxDepth === 0 ? 0 : (plotW - NODE_W) * (d / maxDepth));
 
+    const columnHeights = columns.map(
+      (column) =>
+        column.reduce((s, i) => s + Math.max(value[i] * scale, MIN_H), 0) +
+        Math.max(0, column.length - 1) * GAP,
+    );
+    const plotH = Math.max(targetPlotH, ...columnHeights);
+
     const nodes: LaidNode[] = new Array(n);
     for (let d = 0; d <= maxDepth; d += 1) {
       const column = columns[d];
-      const totalPx =
-        column.reduce((s, i) => s + Math.max(value[i] * scale, MIN_H), 0) +
-        (column.length - 1) * GAP;
-      let y = plotTop + Math.max(0, (plotH - totalPx) / 2);
+      const totalPx = columnHeights[d];
+      let y = padTop + Math.max(0, (plotH - totalPx) / 2);
       for (const i of column) {
         const h = Math.max(value[i] * scale, MIN_H);
         nodes[i] = {
@@ -314,7 +326,20 @@ export function SankeySvg({
     for (const box of boxes) {
       if (box.movable) labelY[box.index] = box.baseline;
     }
-    return { nodes, ribbons, labelY, labelMode, maxDepth };
+    const bottomOfNodes = Math.max(0, ...nodes.map((node) => node.y + node.h));
+    const bottomOfLabels = Math.max(
+      0,
+      ...boxes.map((box) => box.baseline + (box.twoLine ? 20 : 4)),
+    );
+    const svgHeight = Math.ceil(
+      Math.max(
+        height,
+        padTop + plotH + padBottom,
+        bottomOfNodes + padBottom,
+        bottomOfLabels + padBottom,
+      ),
+    );
+    return { nodes, ribbons, labelY, labelMode, maxDepth, svgHeight };
   }, [data, height, width]);
 
   return (
@@ -322,7 +347,7 @@ export function SankeySvg({
     // narrow screen the diagram keeps its size and the card scrolls instead.
     <div className="overflow-x-auto">
       <svg
-        viewBox={`0 0 ${width} ${height}`}
+        viewBox={`0 0 ${width} ${layout.svgHeight}`}
         style={{ width: "100%", minWidth: "40rem", height: "auto", fontFamily: "inherit" }}
         role="img"
         aria-label="Sankey diagram"
