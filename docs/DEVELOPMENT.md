@@ -25,6 +25,12 @@ backend is FastAPI/uvicorn on port 8765 with auto-reload enabled. Use
 be any valid TCP port from `1` to `65535`; `FRONTEND_PORT` and `BACKEND_PORT`
 are accepted as aliases for `PORT` and `API_PORT`.
 
+Before starting anything, `./run.sh` checks that both ports are free. If one
+is taken it prints the process listening there (pid, uptime, command and
+working directory, which tells one checkout's copy from another's) and
+exits. It prints the same if a server exits later and its port turns out to
+be held by something else.
+
 `./run.sh` also watches the backend while it runs. It requests `/api/health`
 every 10 seconds; after three misses in a row it prints what the backend
 processes looked like, asks the worker for a dump of every thread's stack
