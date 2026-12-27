@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from html import escape
 from pathlib import Path
@@ -10,8 +11,8 @@ from .db import SessionLocal, init_db
 from .profiles import get_active_profile
 from .routers import imports as import_router
 from .staging import (
+    already_applied,
     default_staging_dir,
-    existing_batch_for_sha,
     load_state,
     read_manifest,
     save_state,
@@ -122,6 +123,7 @@ def main() -> None:
 
     state = load_state(args.state)
     applied_sha256 = state.setdefault("applied_sha256", {})
+    dismissed_sha256 = state.get("dismissed_sha256", {})
     did_backup = False
     imported = 0
     seen_sha256: set[str] = set()
@@ -148,7 +150,15 @@ def main() -> None:
                 print(f"[import] skip duplicate manifest entry: {file_path.name}")
                 continue
             seen_sha256.add(sha256)
-            if sha256 in applied_sha256 or existing_batch_for_sha(db, sha256):
+            if hashlib.sha256(file_path.read_bytes()).hexdigest() != sha256:
+                # Fetched again since: a later manifest line describes what
+                # is on disk now, and is the one any dismissal names.
+                print(f"[import] skip {file_path.name}: changed since it was staged")
+                continue
+            if sha256 in dismissed_sha256:
+                print(f"[import] skip dismissed: {file_path.name}")
+                continue
+            if already_applied(db, sha256, kind, applied_sha256.get(sha256)):
                 print(f"[import] skip already applied: {file_path.name}")
                 continue
 

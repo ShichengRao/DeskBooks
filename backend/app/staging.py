@@ -13,6 +13,7 @@ SystemExit at its boundary and the router converts to HTTP errors.
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -132,3 +133,27 @@ def existing_batch_for_sha(db, sha256: str) -> models.ImportBatch | None:
     return db.scalars(
         select(models.ImportBatch).where(models.ImportBatch.notes == f"automation_sha256={sha256}")
     ).first()
+
+
+def already_applied(db, sha256: str, kind: str, record: dict[str, Any] | None) -> bool:
+    """Whether this database still holds what importing the file wrote.
+
+    `record` is the file's entry in the import-state file, if any. That
+    file sits outside the database and is shared by every profile, so on
+    its own it proves nothing: restoring a backup rolls the rows back and
+    leaves the entry behind, and trusting it would make the file
+    impossible to import again."""
+    if kind == "statement":
+        if existing_batch_for_sha(db, sha256) is not None:
+            return True
+        # A file with no rows leaves nothing in the database to look for,
+        # and nothing for a restore to undo.
+        return bool(record and record.get("empty"))
+    if not record or not record.get("as_of"):
+        return False
+    # The snapshot being there is enough. Comparing balances would undo
+    # any that were corrected by hand since.
+    snapshot = select(models.NetWorthSnapshot.id).where(
+        models.NetWorthSnapshot.snapshot_date == date.fromisoformat(record["as_of"])
+    )
+    return db.scalar(snapshot) is not None
